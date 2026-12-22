@@ -923,19 +923,64 @@ function App() {
   });
 
   const [showEntryIntro, setShowEntryIntro] = useState(true);
-  const [content, setContent] = useState(DEFAULT_NOTE);
+  // Work is saved in the browser, so a refresh or a return from the home screen
+  // does not lose the generated notes and the prompt.
+  const [content, setContent] = useState(() => {
+    try {
+      return localStorage.getItem('fatnotes_content') || DEFAULT_NOTE;
+    } catch {
+      return DEFAULT_NOTE;
+    }
+  });
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [sourceFiles, setSourceFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
-  const [userPrompt, setUserPrompt] = useState('');
+  const [userPrompt, setUserPrompt] = useState(() => {
+    try {
+      return localStorage.getItem('fatnotes_user_prompt') || '';
+    } catch {
+      return '';
+    }
+  });
   const [showSettings, setShowSettings] = useState(false);
   const [showOcrSection, setShowOcrSection] = useState(false);
   const [showGlassSection, setShowGlassSection] = useState(false);
   const [error, setError] = useState('');
-  const [noteTopic, setNoteTopic] = useState('AI_Study_Notes');
+  const [noteTopic, setNoteTopic] = useState(() => {
+    try {
+      return localStorage.getItem('fatnotes_note_topic') || 'AI_Study_Notes';
+    } catch {
+      return 'AI_Study_Notes';
+    }
+  });
   const [mobileTab, setMobileTab] = useState<'generator' | 'preview'>('generator');
+
+  // Save the work while it is not being generated. Progress messages such as
+  // "Gemini is analyzing…" are not saved. The last good notes are kept when a
+  // generation fails.
+  useEffect(() => {
+    if (typeof window === 'undefined' || isGenerating) return;
+    const saveWork = () => {
+      try {
+        if (content && content !== DEFAULT_NOTE) {
+          localStorage.setItem('fatnotes_content', content);
+        }
+        localStorage.setItem('fatnotes_user_prompt', userPrompt);
+        localStorage.setItem('fatnotes_note_topic', noteTopic);
+      } catch {
+        // Storage is full or blocked. The app still works, but work is not saved.
+      }
+    };
+    saveWork();
+    window.addEventListener('pagehide', saveWork);
+    document.addEventListener('visibilitychange', saveWork);
+    return () => {
+      window.removeEventListener('pagehide', saveWork);
+      document.removeEventListener('visibilitychange', saveWork);
+    };
+  }, [content, userPrompt, noteTopic, isGenerating]);
 
   // ── Smart Dynamic Screen Size & Orientation Detection ──────────────────
   const [isCompactScreen, setIsCompactScreen] = useState(() => {
