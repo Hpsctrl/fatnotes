@@ -687,6 +687,12 @@ const GEMINI_MODEL_PREFERENCE = [
 
 const geminiModelCache: Record<string, string[]> = {};
 
+const parseModelVersion = (id: string): number => {
+  const match = id.match(/(\d+)(?:\.(\d+))?/);
+  if (!match) return 0;
+  return Number(match[1]) + Number(match[2] || 0) / 100;
+};
+
 const getGeminiCandidateModels = async (apiKey: string): Promise<string[]> => {
   const cacheKey = apiKey.slice(-8);
   if (geminiModelCache[cacheKey]) return geminiModelCache[cacheKey];
@@ -696,17 +702,25 @@ const getGeminiCandidateModels = async (apiKey: string): Promise<string[]> => {
     if (res.ok) {
       const data = await res.json();
       const available: string[] = (data.models || [])
-        .filter((m: any) => m.supportedGenerationMethods?.includes('generateContent') && m.name.startsWith('models/gemini'))
+        .filter((m: any) => {
+          const name: string = m.name || '';
+          return (
+            m.supportedGenerationMethods?.includes('generateContent') &&
+            (name.startsWith('models/gemini') || name.startsWith('models/gemma')) &&
+            !/embedding|image|imagen|tts|audio|live|veo|lyria|nano-banana/i.test(name)
+          );
+        })
         .map((m: any) => m.name.replace('models/', '') as string);
       const ordered = GEMINI_MODEL_PREFERENCE.filter(id => available.includes(id));
-      const extra = available.filter(id =>
-        !ordered.includes(id) &&
-        !id.includes('embedding') &&
-        !id.includes('image') &&
-        !id.includes('-tts') &&
-        !id.includes('live')
-      );
-      if (ordered.length > 0 || extra.length > 0) candidates = [...ordered, ...extra];
+      const newestFirst = (a: string, b: string) => parseModelVersion(b) - parseModelVersion(a);
+      // Unknown models (for example a new free model released later) are sorted
+      // newest first, so the app picks them up without a code change.
+      const extraGemini = available.filter(id => id.startsWith('gemini') && !ordered.includes(id)).sort(newestFirst);
+      // Gemma models have large free daily limits, so they are the last fallback.
+      const gemma = available.filter(id => id.startsWith('gemma')).sort(newestFirst);
+      if (ordered.length > 0 || extraGemini.length > 0 || gemma.length > 0) {
+        candidates = [...ordered, ...extraGemini, ...gemma];
+      }
     }
   } catch (err) {
     // Network failure: try the known free models directly.
@@ -761,7 +775,8 @@ const geminiGenerateContent = async (
     const apiMessage = data?.error?.message || `Gemini API error (${response.status}).`;
     lastError = apiMessage;
     if (response.status === 429) rateLimited = true;
-    const retryable = response.status === 429 || response.status === 404 || response.status >= 500;
+    const freeTierBlock = response.status === 403 && /quota|rate|limit|billing|free tier|not available/i.test(apiMessage);
+    const retryable = response.status === 429 || response.status === 404 || response.status >= 500 || freeTierBlock;
     if (!retryable) throw new Error(apiMessage);
   }
   if (rateLimited) {
