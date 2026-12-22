@@ -2,6 +2,17 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import type { Plugin } from 'vite'
 import { YoutubeTranscript } from 'youtube-transcript'
+import { readFileSync } from 'node:fs'
+import { execSync } from 'node:child_process'
+
+const pkgVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')).version as string;
+let gitCommit = '';
+try {
+  gitCommit = execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+} catch {
+  // Git is not available (for example on some build servers).
+}
+const buildCommit = process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 7) || gitCommit || 'dev';
 
 const youtubeTranscriptApi = (): Plugin => ({
   name: 'youtube-transcript-api',
@@ -261,5 +272,10 @@ const localOcrProxy = (): Plugin => ({
 });
 
 export default defineConfig({
+  define: {
+    __APP_VERSION__: JSON.stringify(pkgVersion),
+    __APP_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+    __APP_COMMIT__: JSON.stringify(buildCommit),
+  },
   plugins: [react(), youtubeTranscriptApi(), webScraperApi(), geminiFileUploadProxy(), localOcrProxy()],
 })
