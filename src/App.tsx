@@ -228,6 +228,35 @@ const OPENROUTER_MODELS = [
   { id: 'openrouter/auto', label: 'Auto (Best for Price)', maxInputChars: 50000 },
 ] as const;
 
+declare const __APP_VERSION__: string;
+declare const __APP_BUILD_TIME__: string;
+declare const __APP_COMMIT__: string;
+
+const formatBuildTime = (iso: string): string => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
+
+const AppVersionInfo = () => (
+  <div className="app-version-info">
+    <div className="app-version-row">
+      <span className="app-version-label">Version</span>
+      <span className="app-version-value">v{__APP_VERSION__} ({__APP_COMMIT__})</span>
+    </div>
+    <div className="app-version-row">
+      <span className="app-version-label">Updated</span>
+      <span className="app-version-value">{formatBuildTime(__APP_BUILD_TIME__)}</span>
+    </div>
+  </div>
+);
+
 const DEFAULT_GEMINI_API_KEY = typeof window !== 'undefined' && typeof window.atob === 'function' ? window.atob('QVEuQWI4Uk42SVUyTllxZmFrcVlzejlxM2V1M1RnVmZwbDNiMFFNRkZqXzB3T2xRaGh1Unc=') : '';
 
 const DEFAULT_NOTE = `# Upload a PDF or Image & Generate Notes or Question Papers!
@@ -2127,6 +2156,9 @@ function App() {
                       <input type="range" min="0" max="30" step="1" value={glassSettings.frost} onChange={e => updateGlassSetting('frost', parseFloat(e.target.value))} />
                     </div>
                   </div>
+
+                  {/* ── App Version & Build Date ─── */}
+                  <AppVersionInfo />
                 </div>
               </motion.div>
             ) : (
@@ -2420,6 +2452,8 @@ function App() {
                     </AnimatePresence>
                   </div>
 
+                  {/* ── App Version & Build Date ─── */}
+                  <AppVersionInfo />
                 </div>
               </motion.div>
             )}
