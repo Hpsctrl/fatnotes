@@ -698,14 +698,18 @@ declare global {
   function liquidGL(options: any): any;
 }
 
-// Free-tier Gemini models, newest first. Limits are per model and per project,
-// so when one model hits its limit we try the next free model.
+// Free-tier Gemini models. Speed was measured with a small live request:
+// 3.8 Flash ~3s (with thinking off), 3.5 Flash-Lite ~1s, 4 Hydrogen ~3s,
+// Helium ~22s (it spends its time thinking). Limits are per model and per
+// project, so when one model hits its limit we try the next free model.
 const GEMINI_MODEL_PREFERENCE = [
-  'gemini-helium',
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-helium',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.7-flash',
   'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
   'gemini-2.5-flash',
@@ -713,6 +717,20 @@ const GEMINI_MODEL_PREFERENCE = [
   'gemini-2.0-flash',
   'gemini-1.5-flash',
 ];
+
+// Thinking models can spend many seconds on hidden reasoning. For a faster
+// answer we ask them to skip thinking. Lite, Gemma and older models do not
+// accept this option, so they are sent as-is.
+const modelAcceptsThinkingOff = (model: string): boolean =>
+  model.startsWith('gemini-') && !/lite|2\.0|1\.5/.test(model);
+
+const withThinkingOff = (payload: Record<string, any>): Record<string, any> => ({
+  ...payload,
+  generationConfig: {
+    ...(payload.generationConfig || {}),
+    thinkingConfig: { thinkingBudget: 0 },
+  },
+});
 
 const geminiModelCache: Record<string, string[]> = {};
 
@@ -780,33 +798,40 @@ const geminiGenerateContent = async (
   for (const model of candidates) {
     if (tried > 0) onFallback?.(model);
     tried++;
-    let response: Response;
-    try {
-      response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        }
-      );
-    } catch (networkErr: any) {
-      lastError = networkErr?.message || 'Network error';
-      continue;
+    // First try with thinking off (for thinking models). If the model rejects
+    // that option with a 400 error, retry the same model with the plain payload.
+    const bodies = modelAcceptsThinkingOff(model) ? [withThinkingOff(payload), payload] : [payload];
+    for (let bodyIndex = 0; bodyIndex < bodies.length; bodyIndex++) {
+      let response: Response;
+      try {
+        response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodies[bodyIndex]),
+          }
+        );
+      } catch (networkErr: any) {
+        lastError = networkErr?.message || 'Network error';
+        break;
+      }
+      const data = await response.json().catch(() => ({} as any));
+      if (response.ok) {
+        const text = extractGeminiText(data);
+        if (text.trim()) return { text, model };
+        lastError = 'Gemini returned an empty response.';
+        break;
+      }
+      const apiMessage = data?.error?.message || `Gemini API error (${response.status}).`;
+      if (response.status === 400 && bodyIndex === 0 && bodies.length > 1) continue;
+      lastError = apiMessage;
+      if (response.status === 429) rateLimited = true;
+      const freeTierBlock = response.status === 403 && /quota|rate|limit|billing|free tier|not available/i.test(apiMessage);
+      const retryable = response.status === 429 || response.status === 404 || response.status >= 500 || freeTierBlock;
+      if (!retryable) throw new Error(apiMessage);
+      break;
     }
-    const data = await response.json().catch(() => ({} as any));
-    if (response.ok) {
-      const text = extractGeminiText(data);
-      if (text.trim()) return { text, model };
-      lastError = 'Gemini returned an empty response.';
-      continue;
-    }
-    const apiMessage = data?.error?.message || `Gemini API error (${response.status}).`;
-    lastError = apiMessage;
-    if (response.status === 429) rateLimited = true;
-    const freeTierBlock = response.status === 403 && /quota|rate|limit|billing|free tier|not available/i.test(apiMessage);
-    const retryable = response.status === 429 || response.status === 404 || response.status >= 500 || freeTierBlock;
-    if (!retryable) throw new Error(apiMessage);
   }
   if (rateLimited) {
     throw new Error(
