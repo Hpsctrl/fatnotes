@@ -669,30 +669,107 @@ declare global {
   function liquidGL(options: any): any;
 }
 
-let cachedGeminiModel: string | null = null;
-const getAvailableGeminiModel = async (apiKey: string): Promise<string> => {
-  if (cachedGeminiModel) return cachedGeminiModel;
-  let targetModel = 'gemini-2.0-flash';
+// Free-tier Gemini models, newest first. Limits are per model and per project,
+// so when one model hits its limit we try the next free model.
+const GEMINI_MODEL_PREFERENCE = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-1.5-flash',
+];
+
+const geminiModelCache: Record<string, string[]> = {};
+
+const getGeminiCandidateModels = async (apiKey: string): Promise<string[]> => {
+  const cacheKey = apiKey.slice(-8);
+  if (geminiModelCache[cacheKey]) return geminiModelCache[cacheKey];
+  let candidates = [...GEMINI_MODEL_PREFERENCE];
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
     if (res.ok) {
       const data = await res.json();
-      const supported = (data.models || []).filter((m: any) => 
-        m.supportedGenerationMethods?.includes('generateContent') && m.name.includes('gemini')
+      const available: string[] = (data.models || [])
+        .filter((m: any) => m.supportedGenerationMethods?.includes('generateContent') && m.name.startsWith('models/gemini'))
+        .map((m: any) => m.name.replace('models/', '') as string);
+      const ordered = GEMINI_MODEL_PREFERENCE.filter(id => available.includes(id));
+      const extra = available.filter(id =>
+        !ordered.includes(id) &&
+        !id.includes('embedding') &&
+        !id.includes('image') &&
+        !id.includes('-tts') &&
+        !id.includes('live')
       );
-      const preferred = supported.find((m: any) => m.name.includes('gemini-2.5-flash'))
-                     || supported.find((m: any) => m.name.includes('gemini-2.0-flash') && !m.name.includes('exp'))
-                     || supported.find((m: any) => m.name.includes('gemini-2.0-flash'))
-                     || supported.find((m: any) => m.name.includes('gemini-1.5-flash-latest'))
-                     || supported.find((m: any) => m.name.includes('gemini-1.5-flash'))
-                     || supported.find((m: any) => m.name.includes('gemini-2.0-pro-exp'))
-                     || supported.find((m: any) => m.name.includes('gemini-1.5-pro'))
-                     || supported[0];
-      if (preferred) targetModel = preferred.name.replace('models/', '');
+      if (ordered.length > 0 || extra.length > 0) candidates = [...ordered, ...extra];
     }
-  } catch (err) {}
-  cachedGeminiModel = targetModel;
-  return targetModel;
+  } catch (err) {
+    // Network failure: try the known free models directly.
+  }
+  geminiModelCache[cacheKey] = candidates;
+  return candidates;
+};
+
+const extractGeminiText = (data: any): string => {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts
+    .filter((p: any) => typeof p?.text === 'string' && !p.thought)
+    .map((p: any) => p.text)
+    .join('');
+};
+
+// Sends a generateContent request. If a model is rate-limited (429), missing (404)
+// or overloaded (5xx), it tries the next free model.
+const geminiGenerateContent = async (
+  apiKey: string,
+  payload: Record<string, any>,
+  onFallback?: (nextModel: string) => void
+): Promise<{ text: string; model: string }> => {
+  const candidates = await getGeminiCandidateModels(apiKey);
+  let lastError = '';
+  let rateLimited = false;
+  let tried = 0;
+  for (const model of candidates) {
+    if (tried > 0) onFallback?.(model);
+    tried++;
+    let response: Response;
+    try {
+      response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
+    } catch (networkErr: any) {
+      lastError = networkErr?.message || 'Network error';
+      continue;
+    }
+    const data = await response.json().catch(() => ({} as any));
+    if (response.ok) {
+      const text = extractGeminiText(data);
+      if (text.trim()) return { text, model };
+      lastError = 'Gemini returned an empty response.';
+      continue;
+    }
+    const apiMessage = data?.error?.message || `Gemini API error (${response.status}).`;
+    lastError = apiMessage;
+    if (response.status === 429) rateLimited = true;
+    const retryable = response.status === 429 || response.status === 404 || response.status >= 500;
+    if (!retryable) throw new Error(apiMessage);
+  }
+  if (rateLimited) {
+    throw new Error(
+      'Gemini rate limit hit on every free model tried. Free limits are small for each model. Wait for the daily reset (midnight US Pacific time), add your own key in Settings, or switch to Groq/OpenRouter.'
+    );
+  }
+  throw new Error(lastError || 'Gemini API error.');
 };
 
 // ─── Individual File Preview Card Component ──────────────────────────────────
@@ -1171,26 +1248,16 @@ function App() {
       throw new Error('Image input requires a Gemini API key. Please add one in settings — it will be used to read the image even if you generate notes with Groq/OpenRouter.');
     }
     const base64 = await fileToBase64(file);
-    const modelName = await getAvailableGeminiModel(key);
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${key}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: 'Extract ALL the text content from this image exactly as written with 100% fidelity. CRITICAL: Never omit or skip ANY dates, years, numbers, names, headings, subheadings, paragraphs, footnotes, or handwritten margin notes. Transcribe everything verbatim without skipping or summarizing.' },
-              { inlineData: { mimeType: file.type, data: base64 } },
-            ],
-          }],
-          generationConfig: { temperature: 0.1 },
-        }),
-      }
-    );
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || 'Failed to read image with Gemini.');
-    return data.candidates[0].content.parts[0].text as string;
+    const { text } = await geminiGenerateContent(key, {
+      contents: [{
+        parts: [
+          { text: 'Extract ALL the text content from this image exactly as written with 100% fidelity. CRITICAL: Never omit or skip ANY dates, years, numbers, names, headings, subheadings, paragraphs, footnotes, or handwritten margin notes. Transcribe everything verbatim without skipping or summarizing.' },
+          { inlineData: { mimeType: file.type, data: base64 } },
+        ],
+      }],
+      generationConfig: { temperature: 0.1 },
+    });
+    return text;
   };
 
   const fileToBase64 = (file: File): Promise<string> =>
@@ -1477,22 +1544,15 @@ function App() {
     contentsParts.push({ text: finalUserContent });
     setContent('Gemini is analyzing transcribed material & generating output…');
 
-    const modelName = await getAvailableGeminiModel(geminiApiKey);
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiApiKey}`,
+    const { text } = await geminiGenerateContent(
+      geminiApiKey,
       {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: contentsParts }],
-          generationConfig: { temperature: 0.2 },
-        }),
-      }
+        contents: [{ role: 'user', parts: contentsParts }],
+        generationConfig: { temperature: 0.2 },
+      },
+      (nextModel) => setContent(`Model busy or rate-limited. Trying ${nextModel}…`)
     );
-
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || 'Gemini API error.');
-    return data.candidates[0].content.parts[0].text as string;
+    return text;
   };
 
   // ── Groq generation ──────────────────────────────────────────────────────
